@@ -64,8 +64,8 @@ WORKDIR /app
 COPY . .
 
 ## install remotes packages
-RUN R -e "remotes::install_github('rivm-syso/samanapir', ref = 'main')"  && \
- R -e "remotes::install_github('rivm-syso/ATdatabase', ref = 'main', build_opts ='')"
+RUN R -e "remotes::install_github('rivm-syso/samanapir', ref = 'develop')"  && \
+ R -e "remotes::install_github('rivm-syso/ATdatabase', ref = 'develop', build_opts ='')"
 
 ## expose app
 EXPOSE 3838
