@@ -51,7 +51,7 @@ flowchart LR
     TQ -->|"dl_station()"| API
     API --> TQ
     TQ -->|"store measurements + locations"| DB
-    app -->|"read cached data only"| DB
+    DB -->|"serves cached data to"| app
 ```
 
 Both processes are started from `global.R` at container boot:
@@ -100,7 +100,10 @@ system2("Rscript", qm_script, wait = FALSE)   # queue_manager.R        (backgrou
 ## 2. The unit of work: a "data request" job document
 
 A job is created by `create_data_request()` (`funs/queue_fun.R`) and stored via
-`ATdatabase::add_doc()` in the `meta` table with `type = "data_req"`.
+`ATdatabase::add_doc()` in the `meta` table with `type = "data_req"`. In the app,
+a job is created when the user clicks the download button in
+`modules/get_data_button.R` (the "Download external" module), which calls
+`create_data_request()`.
 
 - Input: a vector of `kits` (station ids) plus start/end times.
 - Stations are chunked into sub-requests of at most `max_requests` (100) stations
@@ -353,7 +356,7 @@ these four layers separate in your mind:
 |-------|----------------|----------------|
 | **1. Orchestrator** | `funs/download_fun.R` → `dl_station()` | One sensor "kit". Opens the DB connection, reads the kit's metadata, and figures out the 3 related stations (the sensor itself, its KNMI weather station, its LML reference stations). Calls layer 2 once per station. |
 | **2. Caching engine** | `ATdatabase::download_data()` (pkg `rivm-syso/ATdatabase`) | Source-agnostic. For a given station + time range it (a) asks the DB which sub-ranges are **missing**, (b) calls the handler to fetch *only* those, (c) writes the results and records the newly-cached ranges. Never talks to an API itself. |
-| **3. Download handlers** | `funs/database_fun.R` → `download_data_samenmeten` / `download_data_knmi` / `download_data_lml` | Source-specific. Translate a time range into calls to `samanapir`, reshape the response into the canonical `measurements` column layout, and return a data frame. No networking of their own. |
+| **3. Download handlers** | `funs/database_fun.R` → `download_data_samenmeten` / `download_data_knmi` / `download_data_lml` | Source-specific. Translate a time range into calls to `samanapir`, reshape the response into the canonical `measurements` column layout, and return a data frame. Never talks to the network/API themselves. |
 | **4. HTTP / API layer** | `samanapir` package (pkg `rivm-syso/samanapir`) → `GetSamenMetenAPIobs` / `GetKNMIAPI` / `GetLMLstatdataAPI` + `GetAPIDataframe` | The only code that touches the network. Builds URLs, performs the actual `httr::GET` / `wget` request, retries, and parses the raw response (JSON or text) into a data frame. Detailed in §5.6. |
 
 The crucial decoupling is between layer 2 and layer 3: `download_data()` is passed
@@ -391,10 +394,12 @@ flowchart TD
     DB[("SQLite DB<br/>measurements / cache / location")]
 
     DL -->|"1 sensor"| DD
-    DL -->|"meta lookup"| GD
-    DL -->|"KNMI + LML"| DD
+    DL -->|"2 meta lookup"| GD
+    DB -->|"station doc"| GD
+    GD -->|"3 knmicode / pm10closecode / pm25closecode"| DD
     DL -->|"new station?"| ILI --> DB
-    DD --> GDR --> DB
+    DB -->|"cached ranges"| GDR
+    DD --> GDR --> DD
     DD -->|"eval(fun) per missing range"| H1 & H2 & H3
     H1 --> A1
     H2 --> A2
@@ -419,7 +424,9 @@ Shiny connection pool — then:
    codes needed to find the related reference stations: `knmicode` (weather) and
    `pm10closecode` / `pm25closecode` (the nearest official LML air-quality
    stations). If no metadata exists, it logs a warning, disconnects and returns —
-   you only get KNMI/LML data for kits that have been catalogued.
+   you only get KNMI/LML data for kits that already have a `station` metadata
+   document (step 2) in the meta table of the database — kits without one are
+   skipped.
 3. **KNMI weather.** Derives the `KNMI_…` id from `knmicode` and calls
    `download_data(knmistation, …, fun = "download_data_knmi", conn)`. If that
    station's coordinates aren't in the `location` table yet
@@ -484,6 +491,13 @@ Three things to note:
   `NULL` (e.g. a station with no data for that period), `download_data()` still
   calls `insert_downloaded_ranges()`. That records the range as "attempted" so a
   dead/empty station isn't retried forever.
+
+  > **Note:** this caching is currently the same for all three sources. For
+  > KNMI/LML stations, where data is always expected, this means a gap caused by
+  > a transient issue (e.g. a firewall block) won't be retried — unlike for
+  > sensors, where empty periods are a normal, expected case. This is a known
+  > limitation, not by design, and is planned to be addressed in a future
+  > version.
 
 ### 5.5 Inside the handlers — reaching the APIs (layer 3)
 
@@ -611,7 +625,7 @@ process-to-process communication.
 
 | table          | role                                                                                                                                                       |
 |----------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `meta`         | document store (via `ATdatabase::add_doc/get_doc/list_doc`). Holds `data_req`, `data_req_done`, `schedule`, project/municipality info, `datastream`, `station` docs. **This is the job queue / message bus.** |
+| `meta`         | document store (via `ATdatabase::add_doc/get_doc/list_doc`). Holds `data_req`, `data_req_done`, `schedule`, project/municipality info, `datastream`, `station` docs. **This is the job queue / message bus.** See the [`ATdatabase` vignette](https://github.com/rivm-syso/ATdatabase/blob/main/vignettes/ATdatabase.Rmd) for the full document schema and how the document store works. |
 | `measurements` | downloaded time-series values (the cache the app reads)                                                                                                     |
 | `location`     | station coordinates & metadata                                                                                                                              |
 | `cache`        | per-station downloaded date ranges                                                                                                                          |
